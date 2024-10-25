@@ -31,13 +31,13 @@ import hashlib
 import types
 import sys
 
-from django.contrib import admin
+from django.contrib import admin, messages
 from django.core.exceptions import PermissionDenied, ValidationError
 try:
     from django.urls import reverse
 except ImportError:  # Django<2.0
     from django.core.urlresolvers import reverse
-from django.db import transaction
+from django.db import transaction, DatabaseError, IntegrityError
 try:  # Django>=1.9
     from django.apps import apps
     get_model = apps.get_model
@@ -62,6 +62,13 @@ from django.forms.formsets import all_valid
 from django.contrib.admin.templatetags.admin_urls import add_preserved_filters
 
 from . import settings
+
+
+def url_to_edit_object(obj):
+    url = reverse('admin:%s_%s_change' % (
+        obj._meta.app_label, obj._meta.model_name), args=[obj.pk])
+    return '<a href="%s" target="_">%s #%s</a>' % (
+        url, obj._meta.verbose_name, obj.pk)
 
 
 def mass_change_selected(modeladmin, request, queryset):
@@ -248,6 +255,7 @@ class MassAdmin(admin.ModelAdmin):
                 with transaction.atomic():
                     objects_count = 0
                     changed_count = 0
+                    forms_errors = []  # accumulate across all forms
                     objects = queryset.filter(pk__in=object_ids)
                     for obj in objects:
                         objects_count += 1
@@ -271,6 +279,7 @@ class MassAdmin(admin.ModelAdmin):
                                 form,
                                 change=True)
                         else:
+                            forms_errors.append({obj: form.errors})
                             form_validated = False
                             new_object = obj
                         prefixes = {}
@@ -289,36 +298,77 @@ class MassAdmin(admin.ModelAdmin):
 
                         if all_valid(formsets) and form_validated:
                             # self.admin_obj.save_model(request, new_object, form, change=True)
-                            self.save_model(
-                                request,
-                                new_object,
-                                form,
-                                change=True)
-                            form.save_m2m()
-                            for formset in formsets:
-                                self.save_formset(
-                                    request,
-                                    form,
-                                    formset,
-                                    change=True)
+                            #  second transaction.atomic added to avoid:
+                            #  "You can't execute queries ..." error
+                            with transaction.atomic():
 
-                            change_message = self.construct_change_message(
-                                request,
-                                form,
-                                formsets)
-                            self.log_change(
-                                request,
-                                new_object,
-                                change_message)
-                            changed_count += 1
+                                try:
+                                    self.save_model(
+                                        request,
+                                        new_object,
+                                        form,
+                                        change=True)
+                                    form.save_m2m()
+                                    for formset in formsets:
+                                        self.save_formset(
+                                            request,
+                                            form,
+                                            formset,
+                                            change=True)
+                                    change_message = self.construct_change_message(
+                                        request,
+                                        form,
+                                        formsets)
+                                    self.log_change(
+                                        request,
+                                        new_object,
+                                        change_message)
+                                    changed_count += 1
+
+                                except IntegrityError:
+                                    obj_url = url_to_edit_object(obj)
+                                    hint = '(Either run the mass edit without'\
+                                        ' this; or remove the existing record)'
+                                    msg = f'<p>Cannot modify {obj_url}: a '\
+                                        'record already exists in the database'\
+                                        f' {hint}</p>'
+                                    messages.add_message(
+                                        request, messages.ERROR, mark_safe(msg))
+
+                                except DatabaseError as err:
+                                    detail = str(err.__cause__ or str(err) or '')
+                                    obj_url = url_to_edit_object(obj)
+                                    hint = 'Please attempt a manual change.'
+                                    msg = f'<p>Cannot modify {obj_url}: {detail} {hint}</p>'
+                                    messages.add_message(
+                                        request, messages.ERROR, mark_safe(msg))
+
+                                except Exception as err:
+                                    detail = str(err.__cause__ or str(err) or '')
+                                    obj_url = url_to_edit_object(obj)
+                                    hint = 'Please attempt a manual change.'
+                                    msg = f'<p>Cannot modify {obj_url}: {detail} {hint}</p>'
+                                    messages.add_message(
+                                        request, messages.ERROR, mark_safe(msg))
 
                     if changed_count == objects_count:
+                        msg = _('%s out of %s records were successfully edited.' %
+                            (changed_count, objects_count))
+                        messages.add_message(request, messages.INFO, msg)
                         return self.response_change(request, new_object)
                     else:
                         errors = form.errors
                         errors_list = helpers.AdminErrorList(form, formsets)
+                        # Create consolidated feedback on errors
+                        msg = _('%s out of %s records cannot be successfully edited' %
+                            (objects_count - changed_count, objects_count))
+                        messages.add_message(request, messages.ERROR, msg)
+                        for err in forms_errors:
+                            msg = f'<p>{list(err.keys())[0]}:<br/>' \
+                                f'{list(err.values())[0]}</p>'.replace('__all__', 'General')
+                            messages.add_message(request, messages.ERROR, mark_safe(msg))
                         # Raise error for rollback transaction in atomic block
-                        raise ValidationError("Not all forms is correct")
+                        raise ValidationError("The mass edit could not be executed!")
 
             except Exception:
                 general_error = sys.exc_info()[1]
